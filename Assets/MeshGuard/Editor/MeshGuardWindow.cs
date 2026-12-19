@@ -70,7 +70,7 @@ namespace MoJianGuan
                         useIndex = EditorGUILayout.Popup("用于", useIndex, new[] { "仅展示", "需要点击" });
                         budget = EditorGUILayout.IntField("三角面预算", budget);
                         includeVisual = EditorGUILayout.ToggleLeft("附加八视角视觉诊断", includeVisual);
-                        mode = EditorGUILayout.Popup("决策模式", mode, new[] { "离线规则", "本地 AI（LM Studio）" });
+                        mode = EditorGUILayout.Popup("决策模式", mode, new[] { "离线规则", "本地 AI（llama.cpp / LM Studio）" });
                         if (mode == 1)
                         {
                             port = EditorGUILayout.IntField("本地服务端口", port);
@@ -101,6 +101,21 @@ namespace MoJianGuan
             catch (Exception ex) { error = ex.Message; }
         }
 
+        internal AgentRun StartModelCheck(GameObject target, AssetUse use, int triangleBudget, bool allowRepair)
+        {
+            if (request != null) throw new InvalidOperationException("上一项模型请求尚未结束。");
+            asset = target;
+            useIndex = (int)use;
+            budget = triangleBudget;
+            mode = 1;
+            includeVisual = false;
+            port = MeshGuardModel.DefaultPort;
+            model = MeshGuardModel.DefaultModel;
+            Run(allowRepair);
+            if (result == null || !string.IsNullOrEmpty(error)) throw new InvalidOperationException(error);
+            return result;
+        }
+
         private void Run(bool allowRepair)
         {
             if (request != null) return;
@@ -114,7 +129,7 @@ namespace MoJianGuan
                 var modelId = model?.Trim();
                 result = MeshGuardAgent.Begin(path, use, budget, allowRepair,
                     mode == 0 ? "离线规则" : "本地 AI · " + modelId, includeVisual);
-                bool canAskModel = mode == 1 && !result.tools.HasIncomplete;
+                bool canAskModel = mode == 1 && result.before.checksComplete && !result.tools.HasIncomplete;
                 if (mode == 1)
                     result.tools.Plan(MeshGuardTool.Advisor, true,
                         canAskModel ? "尚未执行" : "前置检查不完整，本次没有调用模型。");
@@ -199,10 +214,16 @@ namespace MoJianGuan
                     EditorGUILayout.LabelField("原件问题", EditorStyles.boldLabel);
                 foreach (string finding in before.findings)
                     EditorGUILayout.LabelField("• " + finding, EditorStyles.wordWrappedLabel);
-                if (result.status != "unconfirmed" && result.decision != null && Step(MeshGuardTool.Advisor)?.status == "completed")
-                    EditorGUILayout.LabelField("模型建议（仅供参考）  " + result.decision.reason, EditorStyles.wordWrappedLabel);
-                else if (result.status == "held" && result.decision != null)
-                    EditorGUILayout.LabelField("处理建议  " + result.decision.reason, EditorStyles.wordWrappedLabel);
+                if (!string.IsNullOrEmpty(result.advisorReview))
+                    EditorGUILayout.HelpBox(result.advisorReview,
+                        result.advisorAgrees ? MessageType.Info : MessageType.Warning);
+                if (result.status == "held")
+                {
+                    string recommendation = result.allowRepair && MeshGuardAgent.Choose(before, true).action == "repair_box"
+                        ? "已授权且符合盒形修复条件。可切换到离线规则，重新执行副本修复。"
+                        : MeshGuardAgent.Choose(before, false).reason;
+                    EditorGUILayout.LabelField("处理建议  " + recommendation, EditorStyles.wordWrappedLabel);
+                }
                 if (result.hasVerifiedCopy && GUILayout.Button("在 Project 中定位修复副本"))
                     EditorGUIUtility.PingObject(AssetDatabase.LoadAssetAtPath<GameObject>(result.outputAsset));
                 if (result.visualReportFolder != null && GUILayout.Button("打开八视角诊断图目录"))

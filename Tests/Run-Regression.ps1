@@ -1,11 +1,16 @@
 [CmdletBinding()]
 param(
     [string]$Editor = $env:UNITY_EDITOR,
-    [switch]$ManifestOnly
+    [switch]$ManifestOnly,
+    [switch]$LiveModel
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+if ($LiveModel) {
+    $reply = Invoke-RestMethod -Uri 'http://127.0.0.1:1234/v1/models' -UseBasicParsing -TimeoutSec 8 -MaximumRedirection 0
+    if ($reply.data.id -cnotcontains 'meshguard') { throw 'Start the local meshguard model on port 1234 first.' }
+}
 if (-not $Editor) {
     $Editor = Join-Path $env:ProgramFiles 'Unity\Hub\Editor\2022.3.22f1\Editor\Unity.exe'
 }
@@ -29,6 +34,10 @@ New-Item -ItemType File -Path (Join-Path $work 'MeshGuardTestOnly') | Out-Null
 $log = Join-Path $work 'regression.log'
 $arguments = @('-batchmode', '-quit', '-projectPath', ('"{0}"' -f $work),
     '-executeMethod', 'MoJianGuan.MeshGuardRegression.Run', '-logFile', ('"{0}"' -f $log))
+if ($LiveModel) {
+    $arguments = @('-batchmode', '-projectPath', ('"{0}"' -f $work),
+        '-executeMethod', 'MoJianGuan.MeshGuardRegression.RunWithModel', '-logFile', ('"{0}"' -f $log))
+}
 Write-Output "Isolated Unity project: $work"
 $oldTest = $env:MESHGUARD_TEST_RESULT
 $oldVisual = $env:MESHGUARD_VISUAL_RESULT
@@ -45,7 +54,8 @@ if (-not $process.WaitForExit(300000)) {
 }
 $markers = Select-String -LiteralPath $log -Pattern '^MESHGUARD_' | ForEach-Object { $_.Line }
 $markers
-if ($process.ExitCode -ne 0 -or -not ($markers -match '^MESHGUARD_REGRESSION_PASS ')) {
+if ($process.ExitCode -ne 0 -or -not ($markers -match '^MESHGUARD_REGRESSION_PASS ') -or
+    ($LiveModel -and -not ($markers -match '^MESHGUARD_LIVE_PASS '))) {
     throw "Regression failed (exit $($process.ExitCode)). Check $log"
 }
 Write-Output "Reports: $work\Regression"

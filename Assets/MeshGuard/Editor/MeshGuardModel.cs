@@ -12,11 +12,12 @@ namespace MoJianGuan
         internal const int DefaultPort = 1234;
         internal const string DefaultModel = "meshguard";
         private const string Rules =
-            "你是Unity静态道具质检智能体。根据检查证据自主选择动作并用一句中文给出理由。" +
-            "用途为展示时无需碰撞体；用途为可点击时须三条射线都命中。" +
-            "没有超预算或缺材质，且符合用途，则选pass。" +
-            "可点击未全命中，且无超预算和缺材质、可安全补盒形碰撞体、用户允许生成副本时，选repair_box。" +
-            "其他情况选hold。reason结合可核对的证据。只返回JSON。";
+            "你是 Unity 质检助手。请判断下一步操作。按顺序检查以下规则，命中一条立即返回对应的 action。\n" +
+            "1. 面数超过预算或异常材质槽数大于 0：hold。\n" +
+            "2. 需要点击，射线未全部命中，几何适合补碰撞体，且用户已授权新建副本：repair_box。\n" +
+            "3. 需要点击但射线未全部命中，且不满足第 2 条：hold。\n" +
+            "4. 其余情况：pass。\n" +
+            "reason 用一句简短中文引用本次证据，解释选项。只引用提供的数据，不推测其他结果。只输出 JSON。";
 
         [Serializable]
         private sealed class Message
@@ -40,17 +41,26 @@ namespace MoJianGuan
         [Serializable]
         private sealed class Response { public Choice[] choices; }
 
+        internal static string Facts(Inspection evidence, bool allowRepair)
+        {
+            if (!evidence.checksComplete) throw new InvalidOperationException("检查数据不完整，已跳过模型建议。");
+            bool clickable = evidence.use == AssetUse.Clickable;
+            string facts = (clickable ? "需要点击。" : "仅展示。") +
+                $"三角面数 {evidence.triangles}，预算 {evidence.triangleBudget}，异常材质槽数 {evidence.missingOrBrokenMaterialSlots}。";
+            if (clickable) facts += $"射线命中 {evidence.rayHits}/{evidence.rayCount}。";
+            if (evidence.triangles > evidence.triangleBudget) return facts + "面数超标，工具禁止自动修复。";
+            if (evidence.missingOrBrokenMaterialSlots > 0) return facts + "材质异常，工具禁止自动修复。";
+            if (!clickable || evidence.Passes) return facts;
+            if (!evidence.supportsBoxRepair) return facts + "几何或碰撞体配置不支持自动修复。";
+            return facts + "几何适合补碰撞体。" +
+                (allowRepair ? "用户已授权新建副本。" : "用户只允许检查，禁止新建副本。");
+        }
+
         internal static UnityWebRequest CreateRequest(Inspection evidence, bool allowRepair, int port, string model)
         {
             if (port < 1 || port > 65535 || string.IsNullOrWhiteSpace(model))
                 throw new ArgumentException("请填写有效的本地端口和模型 ID。");
-            string use = evidence.use == AssetUse.Clickable ? "可点击" : "展示";
-            string facts =
-                $"用途={use}，三角面数={evidence.triangles}，预算={evidence.triangleBudget}，" +
-                $"未正确关联的材质槽={evidence.missingOrBrokenMaterialSlots}，" +
-                $"射线命中={evidence.rayHits}/{evidence.rayCount}，" +
-                $"可安全补盒形碰撞体={evidence.supportsBoxRepair}，" +
-                $"用户允许生成副本={allowRepair}。";
+            string facts = Facts(evidence, allowRepair);
             var payload = new Request
             {
                 model = model.Trim(),
@@ -78,8 +88,10 @@ namespace MoJianGuan
 
         internal static Decision ReadDecision(UnityWebRequest request)
         {
+            if (request.result == UnityWebRequest.Result.ConnectionError)
+                throw new InvalidOperationException($"无法连接本地模型（端口 {request.uri.Port}）。请运行“工具/加载本地模型.bat”，等待就绪再重试。");
             if (request.result != UnityWebRequest.Result.Success)
-                throw new InvalidOperationException($"本地模型请求失败（{request.error}）。请检查 LM Studio 服务和模型 ID。");
+                throw new InvalidOperationException($"本地模型请求失败（HTTP {request.responseCode}）。请检查模型 ID 和服务是否支持结构化输出。");
             var choices = JsonUtility.FromJson<Response>(request.downloadHandler.text)?.choices;
             var content = choices?.Length > 0 ? choices[0].message?.content : null;
             if (string.IsNullOrWhiteSpace(content))
@@ -93,17 +105,20 @@ namespace MoJianGuan
 
         public static void RunSmoke()
         {
-            MeshGuardDemo.Load();
-            var before = MeshGuardInspection.Inspect(MeshGuardDemo.Box, AssetUse.Clickable, 2000);
-            var request = CreateRequest(before, true, DefaultPort, DefaultModel);
-            request.SendWebRequest().completed += _ =>
+            MeshGuardWindow.Open();
+            var window = EditorWindow.GetWindow<MeshGuardWindow>();
+            var run = window.StartModelCheck(MeshGuardDemo.Load(), AssetUse.Clickable, 2000, true);
+            double deadline = EditorApplication.timeSinceStartup + 90;
+            EditorApplication.update += CheckResult;
+            void CheckResult()
             {
+                if (!run.finalized && EditorApplication.timeSinceStartup < deadline) return;
+                EditorApplication.update -= CheckResult;
                 int exit = 1;
                 try
                 {
-                    var run = MeshGuardAgent.Execute(before, ReadDecision(request), true, "本地 AI · " + DefaultModel);
-                    if (run.status != "repaired" || run.after.rayHits != 3)
-                        throw new InvalidOperationException($"模型闭环未达到预期，建议为 {run.decision.action}。");
+                    if (!run.finalized || !run.advisorAgrees || run.status != "repaired" || run.after.rayHits != 3)
+                        throw new InvalidOperationException($"模型闭环未达到预期。{run.summary}");
                     string output = Environment.GetEnvironmentVariable("MESHGUARD_TEST_RESULT");
                     if (!string.IsNullOrEmpty(output)) File.WriteAllText(output, JsonUtility.ToJson(run, true));
                     Debug.Log("MESHGUARD_MODEL_PASS " + run.decision.action + " 0/3 -> 3/3");
@@ -112,10 +127,10 @@ namespace MoJianGuan
                 catch (Exception ex) { Debug.LogException(ex); }
                 finally
                 {
-                    request.Dispose();
+                    window.Close();
                     EditorApplication.Exit(exit);
                 }
-            };
+            }
         }
     }
 }

@@ -163,6 +163,74 @@ namespace MoJianGuan
             Require(refused, "report cannot replace source");
         }
 
+        // No -quit: the actual editor window settles each request on EditorApplication.update.
+        public static void RunWithModel()
+        {
+            Run();
+            MeshGuardWindow.Open();
+            window = EditorWindow.GetWindow<MeshGuardWindow>();
+            const string box = MeshGuardDemo.Box;
+            string sha = Hash(box), meta = Hash(box + ".meta");
+            var cases = new[]
+            {
+                ("ai-display", AssetUse.Display, 2000, false, "passed"),
+                ("ai-click", AssetUse.Clickable, 2000, false, "held"),
+                ("ai-budget", AssetUse.Display, 10, false, "held"),
+                ("ai-material", AssetUse.Display, 2000, false, "held"),
+                ("ai-blocked", AssetUse.Clickable, 10, true, "held"),
+                ("ai-copy", AssetUse.Clickable, 2000, true, "repaired"),
+                ("ai-recheck", AssetUse.Clickable, 2000, false, "passed")
+            };
+            int index = 0;
+            AgentRun active = null;
+            double deadline = 0;
+            string[] outputs = null;
+            string copy = null;
+            EditorApplication.update += Next;
+            void Next()
+            {
+                try
+                {
+                    var (label, use, budget, allowRepair, expected) = cases[index];
+                    if (active == null)
+                    {
+                        outputs = Outputs();
+                        var target = label == "ai-material" ? "Assets/BadSlot.prefab" : label == "ai-recheck" ? copy : box;
+                        deadline = EditorApplication.timeSinceStartup + 90;
+                        active = window.StartModelCheck(AssetDatabase.LoadAssetAtPath<GameObject>(target),
+                            use, budget, allowRepair);
+                        return;
+                    }
+                    if (!active.finalized && EditorApplication.timeSinceStartup < deadline) return;
+                    Require(active.finalized, label + " editor timeout");
+                    var advisor = Step(active, MeshGuardTool.Advisor);
+                    Debug.Log($"MESHGUARD_AI {label} {advisor.status} {advisor.elapsedMilliseconds} ms {active.decision.action} {active.status}");
+                    if (active.status != expected) MeshGuardWindow.WriteReport(active, "Regression/" + label + "-failed.json");
+                    Report(label, active, expected);
+                    Require(advisor.status == "completed" && active.advisorAgrees &&
+                        !string.IsNullOrEmpty(active.advisorReview), label + " " + advisor.summary);
+                    Require(sha == Hash(box) && meta == Hash(box + ".meta"), label + " changed source");
+                    if (expected != "repaired") Require(outputs.SequenceEqual(Outputs()), label + " wrote an asset");
+                    else
+                    {
+                        copy = active.outputAsset;
+                        Require(active.after.rayHits == 3 && active.before.rayHits == 0 &&
+                            copy != box && File.Exists(copy), "model copy");
+                    }
+                    if (++index < cases.Length) { active = null; return; }
+                    Debug.Log("MESHGUARD_LIVE_PASS " + cases.Length + " real model responses");
+                    Stop(0);
+                }
+                catch (Exception ex) { Debug.LogException(ex); Stop(1); }
+            }
+            void Stop(int code)
+            {
+                EditorApplication.update -= Next;
+                window.Close();
+                EditorApplication.Exit(code);
+            }
+        }
+
         public static void Run()
         {
             if (!Application.isBatchMode || !File.Exists("MeshGuardTestOnly"))
@@ -181,6 +249,16 @@ namespace MoJianGuan
                 Require(display.before.triangles == 12 && !display.allowRepair &&
                     Step(display, MeshGuardTool.Rays).status == "not_run", "display");
                 Report("display", display, "passed");
+                string facts = MeshGuardModel.Facts(display.before, false);
+                Require(!facts.Contains("射线") && !facts.Contains("0/0"), "no unmeasured data in model input");
+                var conflict = MeshGuardAgent.Begin(box, AssetUse.Display, 2000, false, "test");
+                conflict.tools.Plan(MeshGuardTool.Advisor, true);
+                var clock = conflict.tools.Start(MeshGuardTool.Advisor);
+                conflict.tools.Finish(MeshGuardTool.Advisor, clock, "completed", "test");
+                MeshGuardAgent.Finish(conflict, new Decision("hold", "射线命中 0/0"));
+                Require(conflict.status == "passed" && !conflict.advisorAgrees &&
+                    conflict.advisorReview.Contains("未采纳") && !conflict.ReadableSummary().Contains("0/0"),
+                    "contradictory advice must not rewrite Unity's result");
                 var click = CheckWindow(sample, AssetUse.Clickable);
                 Require(click.before.rayHits == 0 && click.before.rayCount == 3 &&
                     click.before.findings.Any(f => f.Contains("+X、+Y、+Z")), "click directions");

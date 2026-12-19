@@ -34,6 +34,8 @@ namespace MoJianGuan
         public int requiredSteps;
         public int completedRequiredSteps;
         public Decision decision;
+        public string advisorReview;
+        public bool advisorAgrees;
         public string outputAsset;
         public Inspection before;
         public Inspection after;
@@ -73,6 +75,7 @@ namespace MoJianGuan
                     lines.Add(line);
             }
             foreach (var issue in before.findings) lines.Add("原件问题  " + issue);
+            if (!string.IsNullOrEmpty(advisorReview)) lines.Add(advisorReview);
             if (hasVerifiedCopy) lines.Add($"副本复验  命中 {after.rayHits}/{after.rayCount}  {outputAsset}");
             lines.Add("运行 ID  " + runId);
             return string.Join(Environment.NewLine, lines);
@@ -85,6 +88,25 @@ namespace MoJianGuan
             hasVerifiedCopy = after?.Passes == true && !string.IsNullOrEmpty(outputAsset);
             requiredSteps = steps.Count(s => s.required);
             completedRequiredSteps = steps.Count(s => s.required && s.status == "completed");
+            var advisor = steps.FirstOrDefault(s => s.id == nameof(MeshGuardTool.Advisor));
+            if (finalized && advisor?.status == "completed" && decision != null)
+            {
+                // The model proposes an action. Only verified tool results can establish the outcome.
+                advisorAgrees = decision.action == MeshGuardAgent.Choose(before, allowRepair).action &&
+                    ((decision.action == "pass" && status == "passed") ||
+                     (decision.action == "hold" && status == "held") ||
+                     (decision.action == "repair_box" && status == "repaired"));
+                string action = decision.action == "pass" ? "通过" :
+                    decision.action == "repair_box" ? "生成碰撞体副本" : "暂缓放行";
+                advisorReview = $"AI 建议{action} · {advisor.elapsedMilliseconds:N0} ms · " +
+                    (advisorAgrees ? "与复核结果一致" :
+                        decision.action == "hold" && status == "held" ? "模型暂缓修复，未生成副本" : "未采纳，以检查结果为准");
+                // Preserve the original rationale in the JSON. Do not present claims about unmeasured clicks.
+                string reason = decision.reason ?? "";
+                bool unsupported = before.use == AssetUse.Display &&
+                    new[] { "射线", "点击", "命中", "碰撞", "0/0" }.Any(reason.Contains);
+                if (advisorAgrees && !unsupported && reason.Length > 0) advisorReview += "\n" + reason;
+            }
             trace = steps.Select(s => $"{s.name} · {s.Label} · {s.summary}").ToArray();
         }
     }

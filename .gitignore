@@ -11,6 +11,7 @@
 # Local embedded UPM package takes precedence. Fresh clones resolve the pinned manifest.
 /Packages/com.whinarn.unitymeshsimplifier/
 /Packages/packages-lock.json
+/ProjectSettings/PackageManagerSettings.asset
 /实测记录.json
 /接入UnityMCP/
 /.vs/
